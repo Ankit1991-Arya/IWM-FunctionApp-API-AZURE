@@ -1,0 +1,144 @@
+trigger: none
+pr: none
+
+resources:
+  repositories:
+    - repository: templates
+      type: git
+      name: IWM-ADO-TEMPLATES
+      ref: refs/heads/develop
+
+name: $(date:yyyyMMdd)$(rev:.r)_$(applicationName)_${{ parameters.DeployTo }}$(showDryRun)
+
+parameters:
+  - name: GroupName
+    displayName: Component to deploy
+    type: string
+    default: iwm-api-functionapp
+    values:
+      - iwm-api-functionapp
+
+  - name: DeployTo
+    displayName: Deployment environment
+    type: string
+    default: PRD
+    values:
+      - PRD
+
+  - name: DryRun
+    displayName: Use dry run (not actual prod deployment)
+    type: string
+    default: true
+    values:
+      - true
+      - false
+
+variables:
+  - name: buildWorkingDir
+    value: $(Build.SourcesDirectory)
+
+  - group: ${{parameters.GroupName}}
+
+  - name: showDryRun
+    ${{ if  eq(parameters.DryRun, true) }}:
+      value: "_DryRun"
+    ${{ else }}:
+      value: ""
+
+  - name: variablesTemplate
+    ${{ if  eq(parameters.GroupName, 'iwm-api-functionapp') }}:
+      value: "webapp/vars/vars-api-graphql.yml@templates"
+    ${{ else }}:
+      value: "undefined"
+
+  - template: ${{ variables.variablesTemplate }}
+    parameters:
+      deploymentEnvironment: ${{parameters.DeployTo}}
+
+  - name: deploymentTemplate
+    ${{ if  eq(parameters.DryRun, true) }}:
+      value: "webapp/deployments/deployment-webapp-from-current-dryrun.yml@templates"
+    ${{ else }}:
+      value: "webapp/deployments/deployment-webapp-from-current.yml@templates"
+
+stages:
+  - stage: CI
+    jobs:
+      - job: Build
+        displayName: Build ${{parameters.GroupName}}
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - powershell: |
+              echo "##[debug]Build.DefinitionName: $env:BUILD_DEFINITIONNAME"
+              echo "##[debug]Build.BuildId: $env:BUILD_BUILDID"
+              echo "##[debug]Build.BuildNumber: $env:BUILD_BUILDNUMBER"
+              echo "##[debug]Build.Reason: $env:BUILD_REASON"
+              echo "##[debug]Organization URI: $env:SYSTEM_COLLECTIONURI"
+              echo "##[debug]Build.SourceBranchName: $env:BUILD_SOURCEBRANCHNAME"
+              echo "##[debug]Build.SourceBranch: $env:BUILD_SOURCEBRANCH"
+              echo "##[debug]Build.SourceVersionMessage : $env:BUILD_SOURCEVERSIONMESSAGE"
+              echo "##[debug]System.TeamProject = $env:SYSTEM_TEAMPROJECT"
+              echo "##[debug]Build.SourceVersion = $env:BUILD_SOURCEVERSION"
+              echo "##[debug]Build.ArtifactStagingDirectory = $env:BUILD_ARTIFACTSTAGINGDIRECTORY"
+              echo "##[debug]webappServices= $(webappServices)"
+              echo "##[debug]Deployment Environment  = $(deploymentJobEnvironment)"
+              echo "##[debug]applicationName  = $(applicationName)"
+              echo "##[debug]adoServiceConnection = $(adoServiceConnection)"
+            displayName: Debug
+
+          - task: NodeTool@0
+            inputs:
+              versionSpec: "18.x"
+            displayName: "Install Node.js"
+
+          - task: Npm@1
+            displayName: "npm install"
+            inputs:
+              workingDir: "$(Build.SourcesDirectory)"
+              verbose: false
+
+          # Dont want any non relevant files being a part of the artifact
+          - bash: |
+              rm -fr $(System.DefaultWorkingDirectory)/.git
+              rm  $(System.DefaultWorkingDirectory)/.gitignore
+              rm  $(System.DefaultWorkingDirectory)/.env
+              rm  -fr $(System.DefaultWorkingDirectory)/ado-pipelines
+              #rm  -fr $(System.DefaultWorkingDirectory)/ado-templates
+              rm  $(System.DefaultWorkingDirectory)/README.md
+            displayName: "Clean up System.DefaultWorkingDirectory"
+
+          - task: ArchiveFiles@2
+            displayName: 'Archive files'
+            condition: succeeded()
+            inputs:
+              rootFolderOrFile: '$(System.DefaultWorkingDirectory)/src/functions'
+              includeRootFolder: false
+              archiveType: zip
+              archiveFile: $(Build.ArtifactStagingDirectory)/$(Build.BuildId).zip
+              replaceExistingArchive: true
+
+          - task: PublishBuildArtifacts@1
+            displayName: 'Publish Artifact'
+            condition: succeeded()
+            inputs:
+              pathToPublish: '$(Build.ArtifactStagingDirectory)/$(Build.BuildId).zip'
+              artifactName: 'drop'
+
+  - stage: CD
+    displayName: "Deployment ${{parameters.GroupName}}"
+    dependsOn: CI
+    jobs:
+      - deployment: "Deploy"
+        environment: ${{ variables.deploymentJobEnvironment }}
+      - job: Debug 
+        pool:
+            vmImage: ubuntu-latest
+        steps:
+        - task: AzureFunctionApp@2
+          inputs:
+            connectedServiceNameARM: 'az-pd-svc-603-IWM-PRD'
+            appType: 'functionAppLinux'
+            appName: 'iwm-function-app-prd'
+            package: '$(Pipeline.Workspace)/drop/**/*.zip'
+            deploymentMethod: 'zipDeploy'

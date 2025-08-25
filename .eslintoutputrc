@@ -1,0 +1,16 @@
+{
+    "files": ["."],
+    "formats": [
+      {
+        "name": "stylish",
+        "output": "console"
+      },
+      {
+        "name": "json",
+        "output": "file",
+        "path": "eslint-output.json",
+        "id": "jsonFile"
+      }
+    ],
+    "eslintConfig": {}
+  }

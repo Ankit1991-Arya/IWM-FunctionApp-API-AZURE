@@ -1,0 +1,6 @@
+{
+  "reporterEnabled": "spec,mocha-sonarqube-reporter,mocha-junit-reporter",
+  "mochaJunitReporterReporterOptions": {
+    "mochaFile": "junit.xml"
+  }
+}

@@ -1,0 +1,320 @@
+trigger: none
+pr: none
+resources:
+  pipelines:
+    - pipeline: build
+      source: FuncApp-API-Build
+      trigger: 
+        tags:
+          - Tag_SemVerCreated
+        branches:
+          include:
+          - develop
+  repositories:
+    - repository: templates
+      type: git
+      name: IWM-ADO-TEMPLATES
+      ref: refs/heads/develop
+
+#name: $(SourceBranchName)_$(date:yyyyMMdd)$(rev:.r)_$(why)
+name: $(SourceBranchName)_$(why)
+
+parameters:
+# The referenced variable group is expected to have the following variables defined:
+# applicationName: application name
+# applicationTag: component name abbriviation (see Generate Semantic version job for details)
+# versionMajorMinor:  MAJOR.MINOR part in generated semantic version (see Generate Semantic version job for details)
+- name: GroupName
+  displayName: Component
+  type: string
+  default: iwm-api-functionapp
+  values:
+  - iwm-api-functionapp
+
+- name: tagSemVerCreated
+  displayName: Tag for Sem Version
+  type: string
+  default: Tag_SemVerCreated
+  values:
+  - Tag_SemVerCreated
+
+variables:
+
+- group: ${{parameters.GroupName}}
+
+# Branch used by triggering build pipeline which built tagged artifact.
+# Used in get-pipeline_id.yml template to obtain build pipeline id.  
+- name: artifactBranchName
+  value: develop
+
+
+# This is build definition id of the iwm pipeline where
+# build artifact to be deployed is downloaded from
+# I simply got it from portal url https://dev.azure.com/CostcoWholesale/IWM/_build?definitionId=2798
+# technically I probably could obtain it from pipeline name with use "az pipelines build definition list" 
+# but dont' want to spend time for this at this moment.
+- name: BuildDefinitionId
+  value: '4848'
+
+- name: why
+  ${{ if eq(variables['Build.Reason'], 'PullRequest') }}:
+    value: pr
+  ${{ elseif eq(variables['Build.Reason'], 'Manual' ) }}:
+    value: manual
+  ${{ elseif eq(variables['Build.Reason'], 'IndividualCI' ) }}:
+    value: indivci
+  ${{ elseif eq(variables['Build.Reason'], 'ResourceTrigger' ) }}:
+    value: auto  
+  ${{ else }}:
+    value: other
+
+- name: appTag
+  value: $(applicationTag)_develop
+
+- name: jobNameAutoDeploy
+  value: AutoDeploy
+
+- name: jobNameGetPipelineId
+  value: GetPipelineId
+
+
+stages:
+# This stage runs if the pipeline is automatically or manually
+  - stage: Build_Setup
+    displayName: Build Setup Stage
+    jobs:
+    - job: UpdateBuildNumber
+      pool:
+        vmImage: ubuntu-latest
+      variables:
+      - name: azureSubscription
+        value: az-np-svc-603-IWM-ADT
+      steps:
+
+      - script: |
+          echo "resources.pipeline.build.pipelineID: $(resources.pipeline.build.pipelineID)"
+          echo "resources.pipeline.build.runName: $(resources.pipeline.build.runName)"
+          echo "resources.pipeline.build.runID: $(resources.pipeline.build.runID)"
+          echo "resources.pipeline.build.runURI: $(resources.pipeline.build.runURI)"
+          echo "resources.pipeline.build.sourceBranch: $(resources.pipeline.build.sourceBranch)"
+          echo "resources.pipeline.build.sourceCommit: $(resources.pipeline.build.sourceCommit)"
+          echo "resources.pipeline.build.sourceProvider: $(resources.pipeline.build.sourceProvider)"
+          echo "resources.pipeline.build.requestedFor: $(resources.pipeline.build.requestedFor)"
+          echo "resources.pipeline.build.requestedForID: $(resources.pipeline.build.requestedForID)"
+          echo "Resources.TriggeringAlias: $(Resources.TriggeringAlias)"
+          echo "appTag: $(appTag)"
+          echo "artifactBranchName: $(artifactBranchName)"
+          echo "azureSubscription: $(azureSubscription)"
+        displayName: Debug   
+
+      - task: AzureCLI@2
+        displayName: 'Update Build Number'
+        inputs:
+          azureSubscription: ${{ variables.azureSubscription }}
+          scriptType: bash
+          scriptLocation: inlineScript
+          inlineScript: |
+            echo "##vso[build.updatebuildnumber]v$(resources.pipeline.build.runName)_$(why)"
+
+#################################################################################################
+#
+# ADT AUTOMATED DEPLOYMENT
+# This stage runs only when the pipeline is automatically triggered by FuncApp-API-Build pipeline
+#
+################################################################################################# 
+  - ${{ if eq(variables['Build.Reason'], 'ResourceTrigger') }}:
+    - stage: ADT_CD
+      displayName: Deploy to ADT 
+      jobs:
+      - job: Deploy
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+
+          - bash: |
+                echo "##[debug]Pipeline.Workspace $(Pipeline.Workspace)"
+                echo "##[debug]Agent.BuildDirectory $(Agent.BuildDirectory)"
+                echo "##[debug]resources.triggeringAlias $(resources.triggeringAlias)"
+                echo "##[debug]resources.triggeringAlias $(BuildDefinitionId)"
+                echo "##[debug]resources.triggeringAlias $(System.DefaultWorkingDirectory)"
+                echo "##[debug]resources.triggeringAlias $(System.TeamProjectId)"
+            displayName: Debug
+
+          - task: DownloadPipelineArtifact@2
+            displayName: 'Download Drop Artifact'
+            inputs:
+              buildType: 'specific'
+              project: '1a50a92b-c785-4e6e-b4de-6dfd96552843'
+              definition: $(BuildDefinitionId)
+              buildVersionToDownload: 'latest'
+              artifactName: 'drop'
+              targetPath: '$(Pipeline.Workspace)/drop/'
+          - task: AzureFunctionApp@2
+            inputs:
+              connectedServiceNameARM: 'az-np-svc-603-IWM-ADT'
+              appType: 'functionAppLinux'
+              appName: 'iwm-function-app-adt'
+              package: '$(Pipeline.Workspace)/drop/**/*.zip'
+              deploymentMethod: 'zipDeploy'
+
+#################################################################################################
+#
+# QAT AUTOMATED DEPLOYMENT
+# This stage runs only when the pipeline is automatically triggered by FuncApp-API-Build pipeline
+#
+################################################################################################# 
+  - ${{ if eq(variables['Build.Reason'], 'ResourceTrigger') }}: 
+    - stage: QAT_CD
+      dependsOn: 
+        - ADT_CD
+      displayName: Deploy to QAT
+      jobs:
+      - job: Deploy_QAT
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+
+          - bash: |
+              echo "##[debug]Pipeline.Workspace $(Pipeline.Workspace)"
+              echo "##[debug]Agent.BuildDirectory $(Agent.BuildDirectory)"
+              echo "##[debug]resources.triggeringAlias $(resources.triggeringAlias)"
+              echo "##[debug]resources.triggeringAlias $(BuildDefinitionId)"
+              echo "##[debug]resources.triggeringAlias $(System.DefaultWorkingDirectory)"
+              echo "##[debug]resources.triggeringAlias $(System.TeamProjectId)"
+            displayName: Debug
+
+          - task: DownloadPipelineArtifact@2
+            displayName: 'Download Drop Artifact'
+            inputs:
+              buildType: 'specific'
+              project: '1a50a92b-c785-4e6e-b4de-6dfd96552843'
+              definition: $(BuildDefinitionId)
+              buildVersionToDownload: 'latest'
+              artifactName: 'drop'
+              targetPath: '$(Pipeline.Workspace)/drop/'
+          - task: AzureFunctionApp@2
+            inputs:
+              connectedServiceNameARM: 'az-np-svc-603-IWM-QAT'
+              appType: 'functionAppLinux'
+              appName: 'iwm-function-app-qat'
+              package: '$(Pipeline.Workspace)/drop/**/*.zip'
+              deploymentMethod: 'zipDeploy'
+#################################################################################################
+#
+# MANUAL DEPLOYMENT
+# The stages below run only when the pipeline is manually triggered by ADO user
+#
+################################################################################################# 
+  - ${{ if eq(variables['Build.Reason'], 'Manual') }}: 
+    - stage: Manual_Run_Setup
+      dependsOn: []
+      displayName: Manually Triggered Setup
+      variables:
+      - name: azureSubscription
+        value: az-np-svc-603-IWM-ADT   
+      jobs:
+      - job: Get_Tag
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+
+        - bash: |
+            echo "##[debug]Build.Reason: $(Build.Reason)"
+            echo "##[debug]System.TeamProjectId: $(System.TeamProjectId)"
+            echo "##[debug]Build.SourceBranchName: $(Build.SourceBranchName)"
+            echo "##[debug]Build.SourceBranch: $(Build.SourceBranch)"
+            echo "##[debug]appTag: _$(appTag)"
+          displayName: Get Tag
+
+#################################################################################################
+#
+# ADT MANUAL DEPLOYMENT
+# This stage runs only when the pipeline is manually triggered by ADO user
+#
+################################################################################################# 
+  - ${{ if eq(variables['Build.Reason'], 'Manual') }}: 
+    - stage: ADT_MANUAL
+      dependsOn: Manual_Run_Setup
+      displayName: Deploy to ADT
+      variables:
+      - name: PipelineId
+        value: $[stageDependencies.Manual_Run_Setup.${{ variables.jobNameGetPipelineId }}.outputs['GetPipelineID.PipelineId']]
+      jobs:
+
+        - job: Deploy_ADT
+          pool:
+            vmImage: ubuntu-latest
+          steps:
+          - bash: |
+              echo "##[warning]This is a placeholder for ADT deployment step"
+              echo "##[debug]PipelineId $PIPELINEID"
+              echo "##[debug] PipelineId:  $(PipelineId)"
+              echo "##[debug] deploymentJobEnvironment: ${{ variables.deploymentJobEnvironment }}"
+              echo "##[debug] webappServices : ${{ variables.webappServices  }}"
+              echo "##[debug] adoServiceConnection : ${{ variables.adoServiceConnection  }}"            
+            displayName: Debug
+          - task: DownloadPipelineArtifact@2
+            displayName: 'Download Drop Artifact'
+            inputs:
+              buildType: 'specific'
+              project: '1a50a92b-c785-4e6e-b4de-6dfd96552843'
+              definition: $(BuildDefinitionId)
+              buildVersionToDownload: 'latest'
+              artifactName: 'drop'
+              targetPath: '$(Pipeline.Workspace)/drop/'
+          - task: AzureFunctionApp@2
+            inputs:
+              connectedServiceNameARM: 'az-np-svc-603-IWM-ADT'
+              appType: 'functionAppLinux'
+              appName: 'iwm-function-app-adt'
+              package: '$(Pipeline.Workspace)/drop/**/*.zip'
+              deploymentMethod: 'zipDeploy'
+
+#################################################################################################
+#
+# QAT MANUAL DEPLOYMENT
+# This stage runs only when the pipeline is manually triggered by ADO user
+#
+################################################################################################# 
+  - ${{ if eq(variables['Build.Reason'], 'Manual') }}: 
+    - stage: QAT_MANUAL
+      dependsOn: 
+        - Manual_Run_Setup
+        - ADT_MANUAL
+      displayName: Deploy to QAT
+      variables:
+        - name: PipelineId
+          value: $[stageDependencies.Manual_Run_Setup.${{ variables.jobNameGetPipelineId }}.outputs['GetPipelineID.PipelineId']]
+
+      jobs:
+
+        - job: Deploy_QAT
+          pool:
+            vmImage: ubuntu-latest
+          steps:
+          - bash: |
+              echo "##[warning]This is a placeholder for QAT deployment step"
+              echo "##[debug]PipelineId $PIPELINEID"
+              echo "##[debug] PipelineId:  $(PipelineId)"
+              echo "##[debug] deploymentJobEnvironment: ${{ variables.deploymentJobEnvironment }}"
+              echo "##[debug] webappServices : ${{ variables.webappServices  }}"
+              echo "##[debug] adoServiceConnection : ${{ variables.adoServiceConnection  }}"            
+            displayName: Debug
+
+          - task: DownloadPipelineArtifact@2
+            displayName: 'Download Drop Artifact'
+            inputs:
+              buildType: 'specific'
+              project: '1a50a92b-c785-4e6e-b4de-6dfd96552843'
+              definition: $(BuildDefinitionId)
+              buildVersionToDownload: 'latest'
+              artifactName: 'drop'
+              targetPath: '$(Pipeline.Workspace)/drop/'
+          - task: AzureFunctionApp@2
+            inputs:
+              connectedServiceNameARM: 'az-np-svc-603-IWM-QAT'
+              appType: 'functionAppLinux'
+              appName: 'iwm-function-app-qat'
+              package: '$(Pipeline.Workspace)/drop/**/*.zip'
+              deploymentMethod: 'zipDeploy'
+

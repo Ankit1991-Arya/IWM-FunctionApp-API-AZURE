@@ -1,0 +1,7 @@
+#Ignore non-code directories
+.vscode/
+ado-pipelines/
+ado-pipelines-poc/
+ado-templates/
+node_modules/
+.eslintrc.cjs

@@ -1,0 +1,167 @@
+trigger: none
+  # branches:
+  #   include:
+  #   - refs/heads/develop-poc
+  #   - devops/*
+  #   - hotfix/*
+  #   - bugfix/*
+
+resources:
+  repositories:
+    - repository: templates
+      type: git
+      name: IWM-ADO-TEMPLATES
+      ref: refs/heads/develop
+
+name: $(date:yyyyMMdd)$(rev:.r)
+
+parameters:
+# The referenced variable group is expected to have the following variables defined:
+# applicationName: application name
+# applicationTag: component name abbriviation (see Generate Semantic version job for details)
+# versionMajorMinor:  MAJOR.MINOR part in generated semantic version (see Generate Semantic version job for details)
+- name: GroupName
+  displayName: Component
+  type: string
+  default: iwm-api-functionapp
+  values:
+  - iwm-api-functionapp
+
+# Publishing artifacts and semantic version related tasks should be
+# part of the pipeline only if Build.SourceBranchName is the same as the parameter below
+- name: defaultBranchName
+  displayName: Default Branch Name
+  type: string
+  default: develop-poc
+  values:
+  - develop-poc
+
+variables:
+- group: ${{parameters.GroupName}}
+
+- name: tagName
+  value: $(applicationTag)_develop-poc
+
+- name: version.Revision
+  ${{ if  eq(variables['Build.Reason'], 'Manual')  }}:
+  #${{ if and(eq(variables['Build.SourceBranchName'], parameters.defaultBranchName),and(startsWith(variables['Build.SourceVersionMessage'], 'Merged PR'),eq(variables['Build.Reason'], 'IndividualCI'))) }}:
+    value: $[counter(variables['versionMajorMinor'], 0)]
+  ${{ else }}:
+    value: 'none'
+- name: versionNumber
+  ${{ if  eq(variables['Build.Reason'], 'Manual')  }}:
+  #${{ if and(eq(variables['Build.SourceBranchName'], parameters.defaultBranchName),and(startsWith(variables['Build.SourceVersionMessage'], 'Merged PR'),eq(variables['Build.Reason'], 'IndividualCI'))) }}:
+    value: '$(versionMajorMinor).$(version.Revision)' 
+  ${{ else }}:
+    value: 'none'
+
+
+
+stages:
+- stage: CI
+  jobs:
+  - job: Build
+    displayName: Build ${{parameters.GroupName}}
+    pool:
+      vmImage: ubuntu-latest
+    steps:
+
+    - powershell: |
+        echo "##[debug]Build.DefinitionName: $env:BUILD_DEFINITIONNAME"
+        echo "##[debug]Build.BuildId: $env:BUILD_BUILDID"
+        echo "##[debug]Build.BuildNumber: $env:BUILD_BUILDNUMBER"
+        echo "##[debug]Build.Reason: $env:BUILD_REASON"
+        echo "##[debug]Organization URI: $env:SYSTEM_COLLECTIONURI"
+        echo "##[debug]Build.SourceBranchName: $env:BUILD_SOURCEBRANCHNAME"
+        echo "##[debug]Build.SourceBranch: $env:BUILD_SOURCEBRANCH"
+        echo "##[debug]Build.SourceVersionMessage : $env:BUILD_SOURCEVERSIONMESSAGE"
+        echo "##[debug]System.TeamProject = $env:SYSTEM_TEAMPROJECT"
+        echo "##[debug]Build.SourceVersion = $env:BUILD_SOURCEVERSION"
+        echo "##[debug]Build.ArtifactStagingDirectory = $env:BUILD_ARTIFACTSTAGINGDIRECTORY"
+        echo "##[debug]applicationName  = $(applicationName)"
+      displayName: Debug
+
+    - task: NodeTool@0
+      inputs:
+        versionSpec: '18.x'
+      displayName: 'Install Node.js'
+
+    - task: Npm@1
+      displayName: 'npm install'
+      inputs:
+        workingDir: '$(Build.SourcesDirectory)'
+        verbose: false
+
+    # - task: Npm@1
+    #   displayName: 'npm esLint'
+    #   inputs:
+    #     command: 'custom'
+    #     customCommand: 'run code-check'
+    #     workingDir: '$(Build.SourcesDirectory)'
+    #     verbose: false
+
+    - task: Npm@1
+      displayName: 'npm test'
+      inputs:
+        command: 'custom'
+        customCommand: 'run test'
+        workingDir: '$(Build.SourcesDirectory)'
+        verbose: false
+
+#########################################################
+#            Create Artifacts
+#########################################################
+    - ${{ if eq(variables['Build.Reason'], 'Manual') }}:
+    #- ${{ if and(eq(variables['Build.SourceBranchName'], parameters.defaultBranchName),and(startsWith(variables['Build.SourceVersionMessage'], 'Merged PR'),eq(variables['Build.Reason'], 'IndividualCI'))) }}:
+
+      - bash: | 
+          rm -fr $(System.DefaultWorkingDirectory)/.git
+          rm  $(System.DefaultWorkingDirectory)/.gitignore
+          rm  $(System.DefaultWorkingDirectory)/.env
+          rm  -fr $(System.DefaultWorkingDirectory)/ado-pipelines
+          rm  -fr $(System.DefaultWorkingDirectory)/ado-templates
+          rm  $(System.DefaultWorkingDirectory)/README.md
+        displayName: 'Clean up System.DefaultWorkingDirectory'
+
+      - task: ArchiveFiles@2
+        displayName: 'Archive files'
+        condition: succeeded()
+        inputs:
+          rootFolderOrFile: '$(System.DefaultWorkingDirectory)/src/functions'
+          includeRootFolder: false
+          archiveType: zip
+          archiveFile: $(Build.ArtifactStagingDirectory)/$(Build.BuildId).zip
+          replaceExistingArchive: true
+
+      - task: PublishBuildArtifacts@1
+        displayName: 'Publish Artifact'
+        condition: succeeded()
+        inputs:
+          pathToPublish: '$(Build.ArtifactStagingDirectory)/$(Build.BuildId).zip'
+          artifactName: 'drop'
+
+- stage: CD
+  jobs:
+  - job: Deploy
+    displayName: Deploy ${{parameters.GroupName}}
+    pool:
+      vmImage: ubuntu-latest
+    steps:
+
+      - bash: |
+            echo "##[debug]Pipeline.Workspace $(Pipeline.Workspace)"
+            echo "##[debug]Agent.BuildDirectory $(Agent.BuildDirectory)"
+            echo "##[debug]resources.triggeringAlias $(resources.triggeringAlias)"
+        displayName: Debug
+
+      - download: current
+        artifact: drop    
+      - task: AzureFunctionApp@2
+        inputs:
+          connectedServiceNameARM: 'az-np-svc-603-IWM-ADT'
+          appType: 'functionAppLinux'
+          appName: 'iwm-function-app-adt'
+          package: '$(Pipeline.Workspace)/drop/**/*.zip'
+          deploymentMethod: 'zipDeploy'
+
+     
